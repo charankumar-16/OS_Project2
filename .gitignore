@@ -1,0 +1,22 @@
+# Build directories (created by make)
+build/
+
+# Compiled Object files and Binaries
+*.o
+*.bin
+*.a
+*.map
+
+# Disk Images
+*.dsk
+
+# Test Output files
+*.output
+*.result
+*.tar
+
+# Editor temporary files
+.DS_Store
+.vscode/
+*~
+*.swp
