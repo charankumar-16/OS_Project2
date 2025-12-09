@@ -17,9 +17,17 @@
 #include "threads/palloc.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+#include "threads/synch.h"  
+#include "threads/malloc.h"
 
 static thread_func start_process NO_RETURN;
 static bool load (const char *cmdline, void (**eip) (void), void **esp);
+
+
+struct execute_aux {
+  char *file_name;
+  struct child_process *cp;
+};
 
 /* Starts a new thread running a user program loaded from
    FILENAME.  The new thread may be scheduled (and may even exit)
@@ -38,44 +46,97 @@ process_execute (const char *file_name)
     return TID_ERROR;
   strlcpy (fn_copy, file_name, PGSIZE);
 
-  /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create (file_name, PRI_DEFAULT, start_process, fn_copy);
-  if (tid == TID_ERROR)
-    palloc_free_page (fn_copy); 
+
+  struct child_process *cp = malloc(sizeof(struct child_process));
+  if (cp == NULL) {
+    palloc_free_page(fn_copy);
+    return TID_ERROR;
+  }
+
+  cp->pid = TID_ERROR; 
+  cp->load_status = 0;
+  cp->exit_status = 0;
+  cp->wait = false;
+  cp->exit = false;
+  sema_init(&cp->wait_sema, 0);
+  sema_init(&cp->load_sema, 0);
+
+  struct execute_aux *aux = malloc(sizeof(struct execute_aux));
+  if (aux == NULL) {
+    free(cp);
+    palloc_free_page(fn_copy);
+    return TID_ERROR;
+  }
+  aux->file_name = fn_copy;
+  aux->cp = cp;
+
+  char *thread_name_copy = palloc_get_page(0);
+  if (thread_name_copy == NULL) {
+      free(cp); free(aux); palloc_free_page(fn_copy);
+      return TID_ERROR;
+  }
+  strlcpy(thread_name_copy, file_name, PGSIZE);
+  char *save_ptr;
+  char *executable_name = strtok_r(thread_name_copy, " ", &save_ptr);
+
+  tid = thread_create (executable_name, PRI_DEFAULT, start_process, aux);
+  
+  palloc_free_page(thread_name_copy); 
+
+  if (tid == TID_ERROR) {
+    free(cp); free(aux); palloc_free_page(fn_copy);
+    return TID_ERROR;
+  }
+
+  cp->pid = tid;
+  list_push_back(&thread_current()->children, &cp->elem);
+
+  sema_down(&cp->load_sema);
+
+  if (cp->load_status == -1) {
+     return TID_ERROR; 
+  }
   return tid;
 }
 
-/* A thread function that loads a user process and starts it
-   running. */
-static void
-start_process (void *file_name_)
-{
-  char *file_name = file_name_;
-  struct intr_frame if_;
-  bool success;
 
-  /* Initialize interrupt frame and load executable. */
-  memset (&if_, 0, sizeof if_);
-  if_.gs = if_.fs = if_.es = if_.ds = if_.ss = SEL_UDSEG;
-  if_.cs = SEL_UCSEG;
-  if_.eflags = FLAG_IF | FLAG_MBS;
-  success = load (file_name, &if_.eip, &if_.esp);
+   static void
+   start_process (void *aux_ptr) 
+   {
+     struct execute_aux *aux = (struct execute_aux *)aux_ptr;
+     char *file_name = aux->file_name;
+     struct child_process *cp = aux->cp;
+   
+     struct intr_frame if_;
+     bool success;
+   
 
-  /* If load failed, quit. */
-  palloc_free_page (file_name);
-  if (!success) 
-    thread_exit ();
+     thread_current()->cp = cp;
+   
+     memset (&if_, 0, sizeof if_);
+     if_.gs = if_.fs = if_.es = if_.ds = if_.ss = SEL_UDSEG;
+     if_.cs = SEL_UCSEG;
+     if_.eflags = FLAG_IF | FLAG_MBS;
+     success = load (file_name, &if_.eip, &if_.esp);
+   
 
-  /* Start the user process by simulating a return from an
-     interrupt, implemented by intr_exit (in
-     threads/intr-stubs.S).  Because intr_exit takes all of its
-     arguments on the stack in the form of a `struct intr_frame',
-     we just point the stack pointer (%esp) to our stack frame
-     and jump to it. */
-  asm volatile ("movl %0, %%esp; jmp intr_exit" : : "g" (&if_) : "memory");
-  NOT_REACHED ();
-}
-
+     palloc_free_page (file_name);
+     free(aux);
+   
+     if (!success) 
+     {
+       cp->load_status = -1;
+       cp->exit_status = -1;   
+       sema_up(&cp->load_sema);
+       thread_exit ();
+     }
+   
+     cp->load_status = 1;
+     sema_up(&cp->load_sema);
+   
+     asm volatile ("movl %0, %%esp; jmp intr_exit" : : "g" (&if_) : "memory");
+     NOT_REACHED ();
+   }
 /* Waits for thread TID to die and returns its exit status.  If
    it was terminated by the kernel (i.e. killed due to an
    exception), returns -1.  If TID is invalid or if it was not a
@@ -88,7 +149,33 @@ start_process (void *file_name_)
 int
 process_wait (tid_t child_tid UNUSED) 
 {
-  return -1;
+struct thread *cur = thread_current();
+struct list_elem *e;
+
+for (e = list_begin (&cur->children); e != list_end (&cur->children);
+     e = list_next (e))
+  {
+    struct child_process *cp = list_entry (e, struct child_process, elem);
+
+    if (cp->pid == child_tid)
+      {
+        if (cp->wait) return -1;
+        
+        cp->wait = true;
+
+        sema_down (&cp->wait_sema);
+
+        int status = cp->exit_status;
+        
+        list_remove (&cp->elem);
+        free (cp); 
+        
+        return status;
+      }
+  }
+
+return -1;
+
 }
 
 /* Free the current process's resources. */
@@ -97,6 +184,29 @@ process_exit (void)
 {
   struct thread *cur = thread_current ();
   uint32_t *pd;
+
+
+
+
+
+  if (cur->executable != NULL) {
+    file_close(cur->executable);
+}
+
+struct list_elem *e = list_begin(&cur->file_descriptors);
+while (e != list_end(&cur->file_descriptors)) {
+    struct file_desc *fd_struct = list_entry(e, struct file_desc, elem);
+    e = list_remove(e); 
+    file_close(fd_struct->file); 
+    free(fd_struct); 
+}
+
+if (cur->cp != NULL) {
+    cur->cp->exit = true;
+    sema_up(&cur->cp->wait_sema);
+}
+
+
 
   /* Destroy the current process's page directory and switch back
      to the kernel-only page directory. */
@@ -195,7 +305,13 @@ struct Elf32_Phdr
 #define PF_W 2          /* Writable. */
 #define PF_R 4          /* Readable. */
 
-static bool setup_stack (void **esp);
+
+
+
+static bool setup_stack (void **esp, const char *file_name);
+
+
+
 static bool validate_segment (const struct Elf32_Phdr *, struct file *);
 static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
                           uint32_t read_bytes, uint32_t zero_bytes,
@@ -205,118 +321,119 @@ static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
    Stores the executable's entry point into *EIP
    and its initial stack pointer into *ESP.
    Returns true if successful, false otherwise. */
-bool
-load (const char *file_name, void (**eip) (void), void **esp) 
-{
-  struct thread *t = thread_current ();
-  struct Elf32_Ehdr ehdr;
-  struct file *file = NULL;
-  off_t file_ofs;
-  bool success = false;
-  int i;
-
-  /* Allocate and activate page directory. */
-  t->pagedir = pagedir_create ();
-  if (t->pagedir == NULL) 
-    goto done;
-  process_activate ();
-
-  /* Open executable file. */
-  file = filesys_open (file_name);
-  if (file == NULL) 
-    {
-      printf ("load: %s: open failed\n", file_name);
-      goto done; 
-    }
-
-  /* Read and verify executable header. */
-  if (file_read (file, &ehdr, sizeof ehdr) != sizeof ehdr
-      || memcmp (ehdr.e_ident, "\177ELF\1\1\1", 7)
-      || ehdr.e_type != 2
-      || ehdr.e_machine != 3
-      || ehdr.e_version != 1
-      || ehdr.e_phentsize != sizeof (struct Elf32_Phdr)
-      || ehdr.e_phnum > 1024) 
-    {
-      printf ("load: %s: error loading executable\n", file_name);
-      goto done; 
-    }
-
-  /* Read program headers. */
-  file_ofs = ehdr.e_phoff;
-  for (i = 0; i < ehdr.e_phnum; i++) 
-    {
-      struct Elf32_Phdr phdr;
-
-      if (file_ofs < 0 || file_ofs > file_length (file))
-        goto done;
-      file_seek (file, file_ofs);
-
-      if (file_read (file, &phdr, sizeof phdr) != sizeof phdr)
-        goto done;
-      file_ofs += sizeof phdr;
-      switch (phdr.p_type) 
-        {
-        case PT_NULL:
-        case PT_NOTE:
-        case PT_PHDR:
-        case PT_STACK:
-        default:
-          /* Ignore this segment. */
-          break;
-        case PT_DYNAMIC:
-        case PT_INTERP:
-        case PT_SHLIB:
-          goto done;
-        case PT_LOAD:
-          if (validate_segment (&phdr, file)) 
-            {
-              bool writable = (phdr.p_flags & PF_W) != 0;
-              uint32_t file_page = phdr.p_offset & ~PGMASK;
-              uint32_t mem_page = phdr.p_vaddr & ~PGMASK;
-              uint32_t page_offset = phdr.p_vaddr & PGMASK;
-              uint32_t read_bytes, zero_bytes;
-              if (phdr.p_filesz > 0)
-                {
-                  /* Normal segment.
-                     Read initial part from disk and zero the rest. */
-                  read_bytes = page_offset + phdr.p_filesz;
-                  zero_bytes = (ROUND_UP (page_offset + phdr.p_memsz, PGSIZE)
-                                - read_bytes);
-                }
-              else 
-                {
-                  /* Entirely zero.
-                     Don't read anything from disk. */
-                  read_bytes = 0;
-                  zero_bytes = ROUND_UP (page_offset + phdr.p_memsz, PGSIZE);
-                }
-              if (!load_segment (file, file_page, (void *) mem_page,
-                                 read_bytes, zero_bytes, writable))
-                goto done;
-            }
-          else
-            goto done;
-          break;
-        }
-    }
-
-  /* Set up stack. */
-  if (!setup_stack (esp))
-    goto done;
-
-  /* Start address. */
-  *eip = (void (*) (void)) ehdr.e_entry;
-
-  success = true;
-
- done:
-  /* We arrive here whether the load is successful or not. */
-  file_close (file);
-  return success;
-}
-
-/* load() helpers. */
+   bool
+   load (const char *file_name, void (**eip) (void), void **esp) 
+   {
+     struct thread *t = thread_current ();
+     struct Elf32_Ehdr ehdr;
+     struct file *file = NULL;
+     off_t file_ofs;
+     bool success = false;
+     int i;
+   
+     t->pagedir = pagedir_create ();
+     if (t->pagedir == NULL) 
+       goto done;
+     process_activate ();
+   
+     char *fn_copy = palloc_get_page(0);
+     if (fn_copy == NULL) goto done;
+     strlcpy(fn_copy, file_name, PGSIZE);
+     
+     char *save_ptr;
+     char *executable = strtok_r(fn_copy, " ", &save_ptr);
+   
+     file = filesys_open (executable);
+     
+     palloc_free_page(fn_copy); 
+   
+     if (file == NULL) 
+       {
+         printf ("load: %s: open failed\n", file_name);
+         goto done; 
+       }
+   
+     if (file_read (file, &ehdr, sizeof ehdr) != sizeof ehdr
+         || memcmp (ehdr.e_ident, "\177ELF\1\1\1", 7)
+         || ehdr.e_type != 2
+         || ehdr.e_machine != 3
+         || ehdr.e_version != 1
+         || ehdr.e_phentsize != sizeof (struct Elf32_Phdr)
+         || ehdr.e_phnum > 1024) 
+       {
+         printf ("load: %s: error loading executable\n", file_name);
+         goto done; 
+       }
+   
+     file_ofs = ehdr.e_phoff;
+     for (i = 0; i < ehdr.e_phnum; i++) 
+       {
+         struct Elf32_Phdr phdr;
+   
+         if (file_ofs < 0 || file_ofs > file_length (file))
+           goto done;
+         file_seek (file, file_ofs);
+   
+         if (file_read (file, &phdr, sizeof phdr) != sizeof phdr)
+           goto done;
+         file_ofs += sizeof phdr;
+         switch (phdr.p_type) 
+           {
+           case PT_NULL:
+           case PT_NOTE:
+           case PT_PHDR:
+           case PT_STACK:
+           default:
+             break;
+           case PT_DYNAMIC:
+           case PT_INTERP:
+           case PT_SHLIB:
+             goto done;
+           case PT_LOAD:
+             if (validate_segment (&phdr, file)) 
+               {
+                 bool writable = (phdr.p_flags & PF_W) != 0;
+                 uint32_t file_page = phdr.p_offset & ~PGMASK;
+                 uint32_t mem_page = phdr.p_vaddr & ~PGMASK;
+                 uint32_t page_offset = phdr.p_vaddr & PGMASK;
+                 uint32_t read_bytes, zero_bytes;
+                 if (phdr.p_filesz > 0)
+                   {
+                     read_bytes = page_offset + phdr.p_filesz;
+                     zero_bytes = (ROUND_UP (page_offset + phdr.p_memsz, PGSIZE)
+                                   - read_bytes);
+                   }
+                 else 
+                   {
+                     read_bytes = 0;
+                     zero_bytes = ROUND_UP (page_offset + phdr.p_memsz, PGSIZE);
+                   }
+                 if (!load_segment (file, file_page, (void *) mem_page,
+                                    read_bytes, zero_bytes, writable))
+                   goto done;
+               }
+             else
+               goto done;
+             break;
+           }
+       }
+   
+     if (!setup_stack (esp, file_name))
+       goto done;
+   
+     *eip = (void (*) (void)) ehdr.e_entry;
+   
+     success = true;
+   
+    done:
+     if (success) {
+        t->executable = file;
+        file_deny_write(file);
+      } else {
+        file_close (file);
+      }
+     return success;
+   }
 
 static bool install_page (void *upage, void *kpage, bool writable);
 
@@ -424,10 +541,13 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
   return true;
 }
 
+
+
+
 /* Create a minimal stack by mapping a zeroed page at the top of
    user virtual memory. */
 static bool
-setup_stack (void **esp) 
+setup_stack (void **esp, const char *file_name) 
 {
   uint8_t *kpage;
   bool success = false;
@@ -438,11 +558,66 @@ setup_stack (void **esp)
       success = install_page (((uint8_t *) PHYS_BASE) - PGSIZE, kpage, true);
       if (success)
         *esp = PHYS_BASE;
-      else
+      else {
         palloc_free_page (kpage);
+        return false;
+      }
     }
+
+  if (success) {
+      char *fn_copy = palloc_get_page(0);
+      if (fn_copy == NULL) return false;
+      strlcpy(fn_copy, file_name, PGSIZE);
+
+      char *token;
+      char *save_ptr;
+      int argc = 0;
+      char *argv[128]; 
+
+      for (token = strtok_r(fn_copy, " ", &save_ptr); token != NULL; token = strtok_r(NULL, " ", &save_ptr)) {
+          argv[argc++] = token;
+      }
+
+      void *argv_addrs[128]; 
+
+      for (int i = argc - 1; i >= 0; i--) {
+          size_t len = strlen(argv[i]) + 1; 
+          *esp -= len;
+          memcpy(*esp, argv[i], len);
+          argv_addrs[i] = *esp; 
+      }
+
+      while ((uintptr_t)*esp % 4 != 0) {
+          *esp -= 1;
+          uint8_t zero = 0;
+          memcpy(*esp, &zero, 1);
+      }
+
+      *esp -= 4;
+      memset(*esp, 0, 4);
+
+      for (int i = argc - 1; i >= 0; i--) {
+          *esp -= 4;
+          memcpy(*esp, &argv_addrs[i], 4);
+      }
+
+      void *argv_ptr = *esp;
+      *esp -= 4;
+      memcpy(*esp, &argv_ptr, 4);
+
+      *esp -= 4;
+      memcpy(*esp, &argc, 4);
+
+      *esp -= 4;
+      memset(*esp, 0, 4);
+
+      palloc_free_page(fn_copy);
+  }
+
   return success;
 }
+
+
 
 /* Adds a mapping from user virtual address UPAGE to kernel
    virtual address KPAGE to the page table.
