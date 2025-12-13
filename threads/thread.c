@@ -463,10 +463,12 @@ init_thread (struct thread *t, const char *name, int priority)
   t->stack = (uint8_t *) t + PGSIZE;
   t->priority = priority;
   t->magic = THREAD_MAGIC;
-  list_init(&t->children);
-  list_init(&t->file_descriptors);
-  t->next_fd = 2; 
-  t->executable = NULL;
+
+  list_init(&t->child);
+  list_init(&t->file_depts);
+  t->fd_nxt = 2; 
+  t->extble = NULL;
+
   old_level = intr_disable ();
   list_push_back (&all_list, &t->allelem);
   intr_set_level (old_level);

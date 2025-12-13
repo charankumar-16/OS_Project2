@@ -24,9 +24,9 @@ static thread_func start_process NO_RETURN;
 static bool load (const char *cmdline, void (**eip) (void), void **esp);
 
 
-struct execute_aux {
+struct exec_aux {
   char *file_name;
-  struct child_process *cp;
+  struct child_pcs *cp;
 };
 
 /* Starts a new thread running a user program loaded from
@@ -47,21 +47,21 @@ process_execute (const char *file_name)
   strlcpy (fn_copy, file_name, PGSIZE);
 
 
-  struct child_process *cp = malloc(sizeof(struct child_process));
+  struct child_pcs *cp = malloc(sizeof(struct child_pcs));
   if (cp == NULL) {
     palloc_free_page(fn_copy);
     return TID_ERROR;
   }
 
-  cp->pid = TID_ERROR; 
-  cp->load_status = 0;
-  cp->exit_status = 0;
+  cp->p_id = TID_ERROR; 
+  cp->load_sts = 0;
+  cp->exit_sts = 0;
   cp->wait = false;
   cp->exit = false;
-  sema_init(&cp->wait_sema, 0);
-  sema_init(&cp->load_sema, 0);
+  sema_init(&cp->sema_wait, 0);
+  sema_init(&cp->sema_load, 0);
 
-  struct execute_aux *aux = malloc(sizeof(struct execute_aux));
+  struct exec_aux *aux = malloc(sizeof(struct exec_aux));
   if (aux == NULL) {
     free(cp);
     palloc_free_page(fn_copy);
@@ -88,12 +88,12 @@ process_execute (const char *file_name)
     return TID_ERROR;
   }
 
-  cp->pid = tid;
-  list_push_back(&thread_current()->children, &cp->elem);
+  cp->p_id = tid;
+  list_push_back(&thread_current()->child, &cp->elem);
 
-  sema_down(&cp->load_sema);
+  sema_down(&cp->sema_load);
 
-  if (cp->load_status == -1) {
+  if (cp->load_sts == -1) {
      return TID_ERROR; 
   }
   return tid;
@@ -103,9 +103,9 @@ process_execute (const char *file_name)
    static void
    start_process (void *aux_ptr) 
    {
-     struct execute_aux *aux = (struct execute_aux *)aux_ptr;
+     struct exec_aux *aux = (struct exec_aux *)aux_ptr;
      char *file_name = aux->file_name;
-     struct child_process *cp = aux->cp;
+     struct child_pcs *cp = aux->cp;
    
      struct intr_frame if_;
      bool success;
@@ -125,14 +125,14 @@ process_execute (const char *file_name)
    
      if (!success) 
      {
-       cp->load_status = -1;
-       cp->exit_status = -1;   
-       sema_up(&cp->load_sema);
+       cp->load_sts = -1;
+       cp->exit_sts = -1;   
+       sema_up(&cp->sema_load);
        thread_exit ();
      }
    
-     cp->load_status = 1;
-     sema_up(&cp->load_sema);
+     cp->load_sts = 1;
+     sema_up(&cp->sema_load);
    
      asm volatile ("movl %0, %%esp; jmp intr_exit" : : "g" (&if_) : "memory");
      NOT_REACHED ();
@@ -146,36 +146,49 @@ process_execute (const char *file_name)
 
    This function will be implemented in problem 2-2.  For now, it
    does nothing. */
+
+
+
+static struct child_pcs*
+get_child_process (tid_t child_tid)
+{
+  struct thread *cur = thread_current ();
+  struct list_elem *ele;
+
+  for (ele = list_begin (&cur->child); ele != list_end (&cur->child);
+       ele = list_next (ele))
+    {
+      struct child_pcs *cp = list_entry (ele, struct child_pcs, elem);
+      
+      if (cp->p_id == child_tid)
+        {
+          return cp;
+        }
+    }
+  
+  return NULL;
+}
+
 int
 process_wait (tid_t child_tid UNUSED) 
 {
-struct thread *cur = thread_current();
-struct list_elem *e;
+  struct child_pcs *cp = get_child_process (child_tid);
 
-for (e = list_begin (&cur->children); e != list_end (&cur->children);
-     e = list_next (e))
-  {
-    struct child_process *cp = list_entry (e, struct child_process, elem);
+  if (cp == NULL || cp->wait) 
+    {
+      return -1;
+    }
 
-    if (cp->pid == child_tid)
-      {
-        if (cp->wait) return -1;
-        
-        cp->wait = true;
+  cp->wait = true;
 
-        sema_down (&cp->wait_sema);
+  sema_down (&cp->sema_wait);
 
-        int status = cp->exit_status;
-        
-        list_remove (&cp->elem);
-        free (cp); 
-        
-        return status;
-      }
-  }
-
-return -1;
-
+  int status = cp->exit_sts;
+  
+  list_remove (&cp->elem);
+  free (cp); 
+  
+  return status;
 }
 
 /* Free the current process's resources. */
@@ -189,21 +202,21 @@ process_exit (void)
 
 
 
-  if (cur->executable != NULL) {
-    file_close(cur->executable);
+  if (cur->extble != NULL) {
+    file_close(cur->extble);
 }
 
-struct list_elem *e = list_begin(&cur->file_descriptors);
-while (e != list_end(&cur->file_descriptors)) {
-    struct file_desc *fd_struct = list_entry(e, struct file_desc, elem);
+struct list_elem *e = list_begin(&cur->file_depts);
+while (e != list_end(&cur->file_depts)) {
+    struct file_desc *fd_strct = list_entry(e, struct file_desc, elem);
     e = list_remove(e); 
-    file_close(fd_struct->file); 
-    free(fd_struct); 
+    file_close(fd_strct->file); 
+    free(fd_strct); 
 }
 
 if (cur->cp != NULL) {
     cur->cp->exit = true;
-    sema_up(&cur->cp->wait_sema);
+    sema_up(&cur->cp->sema_wait);
 }
 
 
@@ -336,16 +349,16 @@ static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
        goto done;
      process_activate ();
    
-     char *fn_copy = palloc_get_page(0);
-     if (fn_copy == NULL) goto done;
-     strlcpy(fn_copy, file_name, PGSIZE);
+     char *fun_cpy = palloc_get_page(0);
+     if (fun_cpy == NULL) goto done;
+     strlcpy(fun_cpy, file_name, PGSIZE);
      
      char *save_ptr;
-     char *executable = strtok_r(fn_copy, " ", &save_ptr);
+     char *executable = strtok_r(fun_cpy, " ", &save_ptr);
    
      file = filesys_open (executable);
      
-     palloc_free_page(fn_copy); 
+     palloc_free_page(fun_cpy); 
    
      if (file == NULL) 
        {
@@ -427,7 +440,7 @@ static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
    
     done:
      if (success) {
-        t->executable = file;
+        t->extble = file;
         file_deny_write(file);
       } else {
         file_close (file);
@@ -546,6 +559,68 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
 
 /* Create a minimal stack by mapping a zeroed page at the top of
    user virtual memory. */
+
+
+   static int
+   parse_args (char *cmd_line, char **argv) 
+   {
+     int argc = 0;
+     char *token, *save_ptr;
+     
+     for (token = strtok_r (cmd_line, " ", &save_ptr); token != NULL;
+          token = strtok_r (NULL, " ", &save_ptr))
+       {
+         argv[argc++] = token;
+         if (argc >= 128) break; // Prevent overflow
+       }
+       
+     return argc;
+   }
+   
+  
+   static void
+   push_arg_strings (void **esp, int argc, char **argv, void **argv_addrs)
+   {
+     for (int i = argc - 1; i >= 0; i--) 
+       {
+         size_t len = strlen (argv[i]) + 1; 
+         *esp -= len;
+         memcpy (*esp, argv[i], len);
+         argv_addrs[i] = *esp; 
+       }
+   }
+   
+   static void
+   push_arg_pointers (void **esp, int argc, void **argv_addrs)
+   {
+     while ((uintptr_t) *esp % 4 != 0) 
+       {
+         *esp -= 1;
+         uint8_t zero = 0;
+         memcpy (*esp, &zero, 1);
+       }
+   
+     *esp -= 4;
+     memset (*esp, 0, 4);
+   
+     for (int i = argc - 1; i >= 0; i--) 
+       {
+         *esp -= 4;
+         memcpy (*esp, &argv_addrs[i], 4);
+       }
+   
+     void *argv_ptr = *esp;
+     *esp -= 4;
+     memcpy (*esp, &argv_ptr, 4);
+   
+     *esp -= 4;
+     memcpy (*esp, &argc, 4);
+   
+     *esp -= 4;
+     memset (*esp, 0, 4);
+   }
+
+
 static bool
 setup_stack (void **esp, const char *file_name) 
 {
@@ -564,55 +639,24 @@ setup_stack (void **esp, const char *file_name)
       }
     }
 
-  if (success) {
-      char *fn_copy = palloc_get_page(0);
+    if (success) 
+    {
+      char *fn_copy = palloc_get_page (0);
       if (fn_copy == NULL) return false;
-      strlcpy(fn_copy, file_name, PGSIZE);
+      strlcpy (fn_copy, file_name, PGSIZE);
 
-      char *token;
-      char *save_ptr;
-      int argc = 0;
-      char *argv[128]; 
+      char *argv[128];
+      void *argv_addrs[128];
+      int argc;
 
-      for (token = strtok_r(fn_copy, " ", &save_ptr); token != NULL; token = strtok_r(NULL, " ", &save_ptr)) {
-          argv[argc++] = token;
-      }
+      argc = parse_args (fn_copy, argv);
 
-      void *argv_addrs[128]; 
+      push_arg_strings (esp, argc, argv, argv_addrs);
 
-      for (int i = argc - 1; i >= 0; i--) {
-          size_t len = strlen(argv[i]) + 1; 
-          *esp -= len;
-          memcpy(*esp, argv[i], len);
-          argv_addrs[i] = *esp; 
-      }
+      push_arg_pointers (esp, argc, argv_addrs);
 
-      while ((uintptr_t)*esp % 4 != 0) {
-          *esp -= 1;
-          uint8_t zero = 0;
-          memcpy(*esp, &zero, 1);
-      }
-
-      *esp -= 4;
-      memset(*esp, 0, 4);
-
-      for (int i = argc - 1; i >= 0; i--) {
-          *esp -= 4;
-          memcpy(*esp, &argv_addrs[i], 4);
-      }
-
-      void *argv_ptr = *esp;
-      *esp -= 4;
-      memcpy(*esp, &argv_ptr, 4);
-
-      *esp -= 4;
-      memcpy(*esp, &argc, 4);
-
-      *esp -= 4;
-      memset(*esp, 0, 4);
-
-      palloc_free_page(fn_copy);
-  }
+      palloc_free_page (fn_copy);
+    }
 
   return success;
 }

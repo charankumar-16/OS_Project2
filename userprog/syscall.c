@@ -29,7 +29,7 @@ kill_current_process (void)
 {
   struct thread *cur = thread_current ();
   if (cur->cp != NULL)
-    cur->cp->exit_status = -1;
+    cur->cp->exit_sts = -1;
 
   printf ("%s: exit(%d)\n", thread_name (), -1);
 
@@ -38,7 +38,7 @@ kill_current_process (void)
 
 
 static void
-check_valid_ptr (const void *vaddr)
+check_ptr (const void *vaddr)
 {
   if (vaddr == NULL || !is_user_vaddr(vaddr) || pagedir_get_page(thread_current()->pagedir, vaddr) == NULL)
   {
@@ -48,12 +48,12 @@ check_valid_ptr (const void *vaddr)
 }
 
 static void
-check_valid_buffer (const void *vaddr, unsigned size)
+check_buffer (const void *vaddr, unsigned size)
 {
   const char *ptr = (const char *)vaddr;
   for (unsigned i = 0; i < size; i++) 
   {
-      check_valid_ptr(ptr + i);
+    check_ptr(ptr + i);
   }
 }
 
@@ -62,7 +62,7 @@ find_file_desc(int fd)
 {
   struct thread *cur = thread_current();
   struct list_elem *e;
-  for (e = list_begin(&cur->file_descriptors); e != list_end(&cur->file_descriptors); e = list_next(e)) {
+  for (e = list_begin(&cur->file_depts); e != list_end(&cur->file_depts); e = list_next(e)) {
       struct file_desc *desc = list_entry(e, struct file_desc, elem);
       if (desc->fd == fd) {
           return desc;
@@ -71,201 +71,336 @@ find_file_desc(int fd)
   return NULL;
 }
 
+/*SYS_HALT */
+static void
+handle_halt (void)
+{
+  shutdown_power_off ();
+}
+
+/*SYS_EXIT */
+static void
+handle_exit (void *esp)
+{
+  check_ptr (esp + 4);
+  int exit_code = *(int *) (esp + 4);
+  
+  struct thread *current_thread = thread_current ();
+  if (current_thread->cp != NULL) 
+    {
+      current_thread->cp->exit_sts = exit_code;
+    }
+    
+  printf ("%s: exit(%d)\n", thread_name (), exit_code);
+  thread_exit ();
+}
+
+/*SYS_EXEC */
+static void
+handle_exec (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  char *executable_cmd = *(char **) (esp + 4);
+  
+  check_ptr (executable_cmd);
+  f->eax = process_execute (executable_cmd);
+}
+
+/*SYS_WAIT */
+static void
+handle_wait (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  int pid_to_wait = *(int *) (esp + 4);
+  
+  f->eax = process_wait (pid_to_wait);
+}
+
+/*SYS_CREATE */
+static void
+handle_create (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  check_ptr (esp + 8);
+  
+  char *filename_to_create = *(char **) (esp + 4);
+  unsigned file_initial_size = *(unsigned *) (esp + 8);
+  
+  check_ptr (filename_to_create);
+
+  lock_acquire (&filesys_lock);
+  f->eax = filesys_create (filename_to_create, file_initial_size);
+  lock_release (&filesys_lock);
+}
+
+/*SYS_REMOVE */
+static void
+handle_remove (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  char *filename_to_remove = *(char **) (esp + 4);
+  
+  check_ptr (filename_to_remove);
+
+  lock_acquire (&filesys_lock);
+  f->eax = filesys_remove (filename_to_remove);
+  lock_release (&filesys_lock);
+}
+
+/* SYS_OPEN */
+static void
+handle_open (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  char *filename_to_open = *(char **) (esp + 4);
+  
+  check_ptr (filename_to_open);
+
+  lock_acquire (&filesys_lock);
+  struct file *opened_file = filesys_open (filename_to_open);
+  
+  if (opened_file == NULL) 
+    {
+      f->eax = -1;
+    } 
+  else 
+    {
+      struct file_desc *new_fd_struct = malloc (sizeof (struct file_desc));
+      if (new_fd_struct == NULL) 
+        {
+          file_close (opened_file);
+          f->eax = -1;
+        } 
+      else 
+        {
+          new_fd_struct->file = opened_file;
+          new_fd_struct->fd = thread_current ()->fd_nxt++;
+          list_push_back (&thread_current ()->file_depts, &new_fd_struct->elem);
+          f->eax = new_fd_struct->fd;
+        }
+    }
+  lock_release (&filesys_lock);
+}
+
+/*  SYS_FILESIZE */
+static void
+handle_filesize (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  int fd_for_size = *(int *) (esp + 4);
+  
+  lock_acquire (&filesys_lock);
+  struct file_desc *desc_size = find_file_desc (fd_for_size);
+  
+  if (desc_size != NULL) 
+    {
+      f->eax = file_length (desc_size->file);
+    } 
+  else 
+    {
+      f->eax = -1;
+    }
+  lock_release (&filesys_lock);
+}
+
+/*SYS_READ */
+static void
+handle_read (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  check_ptr (esp + 8);
+  check_ptr (esp + 12);
+  
+  int fd_read = *(int *) (esp + 4);
+  void *buffer_read = *(void **) (esp + 8);
+  unsigned size_read = *(unsigned *) (esp + 12);
+  
+  check_buffer (buffer_read, size_read);
+
+  if (fd_read == 0) 
+    { 
+      uint8_t *temp_buf = (uint8_t *) buffer_read;
+      for (unsigned i = 0; i < size_read; i++) 
+        {
+          temp_buf[i] = input_getc ();
+        }
+      f->eax = size_read;
+    } 
+  else 
+    {
+      lock_acquire (&filesys_lock);
+      struct file_desc *desc_read = find_file_desc (fd_read);
+      
+      if (desc_read != NULL) 
+        {
+          f->eax = file_read (desc_read->file, buffer_read, size_read);
+        } 
+      else 
+        {
+          f->eax = -1;
+        }
+      lock_release (&filesys_lock);
+    }
+}
+
+/* SYS_WRITE */
+static void
+handle_write (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  check_ptr (esp + 8);
+  check_ptr (esp + 12);
+  
+  int fd_write = *(int *) (esp + 4);
+  void *buffer_write = *(void **) (esp + 8);
+  unsigned size_write = *(unsigned *) (esp + 12);
+  
+  check_buffer (buffer_write, size_write);
+
+  if (fd_write == 1) 
+    { 
+      putbuf (buffer_write, size_write);
+      f->eax = size_write;
+    } 
+  else 
+    {
+      lock_acquire (&filesys_lock);
+      struct file_desc *desc_write = find_file_desc (fd_write);
+      
+      if (desc_write != NULL) 
+        {
+          f->eax = file_write (desc_write->file, buffer_write, size_write);
+        } 
+      else 
+        {
+          f->eax = 0; 
+        }
+      lock_release (&filesys_lock);
+    }
+}
+
+/* SYS_SEEK */
+static void
+handle_seek (void *esp)
+{
+  check_ptr (esp + 4);
+  check_ptr (esp + 8);
+  
+  int fd_seek = *(int *) (esp + 4);
+  unsigned pos_seek = *(unsigned *) (esp + 8);
+  
+  lock_acquire (&filesys_lock);
+  struct file_desc *desc_seek = find_file_desc (fd_seek);
+  
+  if (desc_seek != NULL) 
+    {
+      file_seek (desc_seek->file, pos_seek);
+    }
+  lock_release (&filesys_lock);
+}
+
+/*SYS_TELL */
+static void
+handle_tell (struct intr_frame *f, void *esp)
+{
+  check_ptr (esp + 4);
+  int fd_tell = *(int *) (esp + 4);
+  
+  lock_acquire (&filesys_lock);
+  struct file_desc *desc_tell = find_file_desc (fd_tell);
+  
+  if (desc_tell != NULL) 
+    {
+      f->eax = file_tell (desc_tell->file);
+    } 
+  else 
+    {
+      f->eax = -1;
+    }
+  lock_release (&filesys_lock);
+}
+
+/*SYS_CLOSE */
+static void
+handle_close (void *esp)
+{
+  check_ptr (esp + 4);
+  int fd_close = *(int *) (esp + 4);
+  
+  lock_acquire (&filesys_lock);
+  struct file_desc *desc_close = find_file_desc (fd_close);
+  
+  if (desc_close != NULL) 
+    {
+      file_close (desc_close->file);
+      list_remove (&desc_close->elem);
+      free (desc_close);
+    }
+  lock_release (&filesys_lock);
+}
+
 static void
 syscall_handler (struct intr_frame *f UNUSED) 
 {
-  void *esp = f->esp;
-  check_valid_ptr(esp);
-  int syscall_num = *(int *)esp;
+  void *stack_ptr = f->esp;
+  check_ptr (stack_ptr);
+  
+  int system_call_number = *(int *) stack_ptr;
 
-  switch (syscall_num)
-  {
-    case SYS_HALT:
-      shutdown_power_off();
-      break;
-
-    case SYS_EXIT:
-      check_valid_ptr(esp + 4);
-      int status = *(int *)(esp + 4);
-      struct thread *cur = thread_current();
-      if (cur->cp != NULL) {
-          cur->cp->exit_status = status;
-      }
-      printf("%s: exit(%d)\n", thread_name(), status);
-      thread_exit();
-      break;
-
-    case SYS_EXEC:
-      check_valid_ptr(esp + 4);
-      char *cmd_line = *(char **)(esp + 4);
-      check_valid_ptr(cmd_line); 
-      f->eax = process_execute(cmd_line);
-      break;
-
-    case SYS_WAIT:
-      check_valid_ptr(esp + 4);
-      int pid = *(int *)(esp + 4);
-      f->eax = process_wait(pid);
-      break;
-
-    case SYS_CREATE:
-      check_valid_ptr(esp + 4);
-      check_valid_ptr(esp + 8);
-      char *name = *(char **)(esp + 4);
-      unsigned initial_size = *(unsigned *)(esp + 8);
-      
-      check_valid_ptr(name); 
-
-      lock_acquire(&filesys_lock);
-      f->eax = filesys_create(name, initial_size);
-      lock_release(&filesys_lock);
-      break;
-
-    case SYS_REMOVE:
-      check_valid_ptr(esp + 4);
-      char *rm_name = *(char **)(esp + 4);
-      
-      check_valid_ptr(rm_name); 
-
-      lock_acquire(&filesys_lock);
-      f->eax = filesys_remove(rm_name);
-      lock_release(&filesys_lock);
-      break;
-
-    case SYS_OPEN:
-      check_valid_ptr(esp + 4);
-      char *open_name = *(char **)(esp + 4);
-      
-      check_valid_ptr(open_name); 
-
-      lock_acquire(&filesys_lock);
-      struct file *file = filesys_open(open_name);
-      if (file == NULL) {
-          f->eax = -1;
-      } else {
-          struct file_desc *fd_struct = malloc(sizeof(struct file_desc));
-          if (fd_struct == NULL) {
-              file_close(file); 
-              f->eax = -1;
-          } else {
-              fd_struct->file = file;
-              fd_struct->fd = thread_current()->next_fd++;
-              list_push_back(&thread_current()->file_descriptors, &fd_struct->elem);
-              f->eax = fd_struct->fd;
-          }
-      }
-      lock_release(&filesys_lock);
-      break;
-
-    case SYS_FILESIZE:
-      check_valid_ptr(esp + 4);
-      int fs_fd = *(int *)(esp + 4);
-      lock_acquire(&filesys_lock);
-      struct file_desc *desc = find_file_desc(fs_fd);
-      if (desc != NULL) {
-          f->eax = file_length(desc->file);
-      } else {
-          f->eax = -1;
-      }
-      lock_release(&filesys_lock);
-      break;
-
-    case SYS_READ:
-      check_valid_ptr(esp + 4);
-      check_valid_ptr(esp + 8);
-      check_valid_ptr(esp + 12);
-      int r_fd = *(int *)(esp + 4);
-      void *r_buffer = *(void **)(esp + 8);
-      unsigned r_size = *(unsigned *)(esp + 12);
-      
-      check_valid_buffer(r_buffer, r_size);
-
-      if (r_fd == 0) { 
-          uint8_t *buf = (uint8_t *)r_buffer;
-          for (unsigned i = 0; i < r_size; i++) {
-              buf[i] = input_getc();
-          }
-          f->eax = r_size;
-      } else {
-          lock_acquire(&filesys_lock);
-          struct file_desc *r_desc = find_file_desc(r_fd);
-          if (r_desc != NULL) {
-              f->eax = file_read(r_desc->file, r_buffer, r_size);
-          } else {
-              f->eax = -1;
-          }
-          lock_release(&filesys_lock);
-      }
-      break;
-
-    case SYS_WRITE:
-      check_valid_ptr(esp + 4);
-      check_valid_ptr(esp + 8);
-      check_valid_ptr(esp + 12);
-      int w_fd = *(int *)(esp + 4);
-      void *w_buffer = *(void **)(esp + 8);
-      unsigned w_size = *(unsigned *)(esp + 12);
-      
-      check_valid_buffer(w_buffer, w_size);
-
-      if (w_fd == 1) { 
-          putbuf(w_buffer, w_size);
-          f->eax = w_size;
-      } else {
-          lock_acquire(&filesys_lock);
-          struct file_desc *w_desc = find_file_desc(w_fd);
-          if (w_desc != NULL) {
-              f->eax = file_write(w_desc->file, w_buffer, w_size);
-          } else {
-              f->eax = 0; 
-          }
-          lock_release(&filesys_lock);
-      }
-      break;
-
-    case SYS_SEEK:
-      check_valid_ptr(esp + 4);
-      check_valid_ptr(esp + 8);
-      int s_fd = *(int *)(esp + 4);
-      unsigned position = *(unsigned *)(esp + 8);
-      
-      lock_acquire(&filesys_lock);
-      struct file_desc *s_desc = find_file_desc(s_fd);
-      if (s_desc != NULL) {
-          file_seek(s_desc->file, position);
-      }
-      lock_release(&filesys_lock);
-      break;
-
-    case SYS_TELL:
-      check_valid_ptr(esp + 4);
-      int t_fd = *(int *)(esp + 4);
-      
-      lock_acquire(&filesys_lock);
-      struct file_desc *t_desc = find_file_desc(t_fd);
-      if (t_desc != NULL) {
-          f->eax = file_tell(t_desc->file);
-      } else {
-          f->eax = -1;
-      }
-      lock_release(&filesys_lock);
-      break;
-
-    case SYS_CLOSE:
-      check_valid_ptr(esp + 4);
-      int c_fd = *(int *)(esp + 4);
-      
-      lock_acquire(&filesys_lock);
-      struct file_desc *c_desc = find_file_desc(c_fd);
-      if (c_desc != NULL) {
-          file_close(c_desc->file);
-          list_remove(&c_desc->elem);
-          free(c_desc);
-      }
-      lock_release(&filesys_lock);
-      break;
-
-    default:
-      thread_exit();
-  }
+  if (system_call_number == SYS_HALT)
+    {
+      handle_halt ();
+    }
+  else if (system_call_number == SYS_EXIT)
+    {
+      handle_exit (stack_ptr);
+    }
+  else if (system_call_number == SYS_EXEC)
+    {
+      handle_exec (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_WAIT)
+    {
+      handle_wait (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_CREATE)
+    {
+      handle_create (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_REMOVE)
+    {
+      handle_remove (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_OPEN)
+    {
+      handle_open (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_FILESIZE)
+    {
+      handle_filesize (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_READ)
+    {
+      handle_read (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_WRITE)
+    {
+      handle_write (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_SEEK)
+    {
+      handle_seek (stack_ptr);
+    }
+  else if (system_call_number == SYS_TELL)
+    {
+      handle_tell (f, stack_ptr);
+    }
+  else if (system_call_number == SYS_CLOSE)
+    {
+      handle_close (stack_ptr);
+    }
+  else
+    {
+      thread_exit ();
+    }
 }

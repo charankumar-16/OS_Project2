@@ -92,7 +92,7 @@ kill (struct intr_frame *f)
 
      
       if (thread_current()->cp != NULL) {
-         thread_current()->cp->exit_status = -1;
+         thread_current()->cp->exit_sts = -1;
      }
 
 
@@ -105,7 +105,7 @@ kill (struct intr_frame *f)
          here.)  Panic the kernel to make the point.  */
       printf("%s: exit(-1)\n", thread_name());
       if (thread_current()->cp != NULL)
-            thread_current()->cp->exit_status = -1;
+            thread_current()->cp->exit_sts = -1;
  
       thread_exit();
  

@@ -17,14 +17,14 @@ struct file_desc {
 };
 
 
-struct child_process {
-   int pid;                  
-   int load_status;         
-   int exit_status;           
+struct child_pcs {
+   int p_id;                  
+   int load_sts;         
+   int exit_sts;           
    bool wait;                
    bool exit;                 
-   struct semaphore wait_sema; 
-   struct semaphore load_sema; 
+   struct semaphore sema_wait; 
+   struct semaphore sema_load; 
    struct list_elem elem;   
 };
 
@@ -121,12 +121,14 @@ struct thread
     struct list_elem elem;              /* List element. */
 
 
-    struct list children;       
-    struct child_process *cp;   
+
+    struct list child;       
+    struct child_pcs *cp;   
     
-    struct list file_descriptors; 
-    int next_fd;                  
-    struct file *executable;     
+    struct list file_depts; 
+    int fd_nxt;                  
+    struct file *extble;     
+
 
     
 #ifdef USERPROG
