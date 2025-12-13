@@ -4,6 +4,8 @@
 #include "userprog/gdt.h"
 #include "threads/interrupt.h"
 #include "threads/thread.h"
+#include "userprog/process.h"   
+
 
 /* Number of page faults processed. */
 static long long page_fault_cnt;
@@ -86,9 +88,14 @@ kill (struct intr_frame *f)
     case SEL_UCSEG:
       /* User's code segment, so it's a user exception, as we
          expected.  Kill the user process.  */
-      printf ("%s: dying due to interrupt %#04x (%s).\n",
-              thread_name (), f->vec_no, intr_name (f->vec_no));
-      intr_dump_frame (f);
+      printf("%s: exit(-1)\n", thread_name());
+
+     
+      if (thread_current()->cp != NULL) {
+         thread_current()->cp->exit_sts = -1;
+     }
+
+
       thread_exit (); 
 
     case SEL_KCSEG:
@@ -96,9 +103,12 @@ kill (struct intr_frame *f)
          Kernel code shouldn't throw exceptions.  (Page faults
          may cause kernel exceptions--but they shouldn't arrive
          here.)  Panic the kernel to make the point.  */
-      intr_dump_frame (f);
-      PANIC ("Kernel bug - unexpected interrupt in kernel"); 
-
+      printf("%s: exit(-1)\n", thread_name());
+      if (thread_current()->cp != NULL)
+            thread_current()->cp->exit_sts = -1;
+ 
+      thread_exit();
+ 
     default:
       /* Some other code segment?  Shouldn't happen.  Panic the
          kernel. */
@@ -151,11 +161,6 @@ page_fault (struct intr_frame *f)
   /* To implement virtual memory, delete the rest of the function
      body, and replace it with code that brings in the page to
      which fault_addr refers. */
-  printf ("Page fault at %p: %s error %s page in %s context.\n",
-          fault_addr,
-          not_present ? "not present" : "rights violation",
-          write ? "writing" : "reading",
-          user ? "user" : "kernel");
   kill (f);
 }
 

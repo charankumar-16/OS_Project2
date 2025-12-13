@@ -5,6 +5,33 @@
 #include <list.h>
 #include <stdint.h>
 
+#include "threads/synch.h"
+
+
+struct file; 
+
+struct file_desc {
+    int fd;
+    struct file *file;
+    struct list_elem elem;
+};
+
+
+struct child_pcs {
+   int p_id;                  
+   int load_sts;         
+   int exit_sts;           
+   bool wait;                
+   bool exit;                 
+   struct semaphore sema_wait; 
+   struct semaphore sema_load; 
+   struct list_elem elem;   
+};
+
+
+
+
+
 /* States in a thread's life cycle. */
 enum thread_status
   {
@@ -93,6 +120,17 @@ struct thread
     /* Shared between thread.c and synch.c. */
     struct list_elem elem;              /* List element. */
 
+
+
+    struct list child;       
+    struct child_pcs *cp;   
+    
+    struct list file_depts; 
+    int fd_nxt;                  
+    struct file *extble;     
+
+
+    
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
     uint32_t *pagedir;                  /* Page directory. */
